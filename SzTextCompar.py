@@ -25,6 +25,7 @@ import json
 import hashlib
 import webbrowser
 import concurrent.futures
+import multiprocessing
 from pathlib import Path
 from collections import Counter
 import math
@@ -84,7 +85,7 @@ CURRENT_LANGUAGE = "en"
 UI_TRANSLATIONS = {
     "hu": {},
     "en": {
-        "SzTextCompar 1.0 - Szöveghasonlóság-elemző": "SzTextCompar 1.0 - Text Similarity Analyzer",
+        "SzTextCompar 2.0 - Szöveghasonlóság-elemző": "SzTextCompar 2.0 - Text Similarity Analyzer",
         "⬅ Vissza": "⬅ Back", "Nincs több visszavonható lépés.": "Nothing to undo.",
         "Sikeres visszalépés az előző állapotba.": "Successfully restored the previous state.",
         "Kétfájlos Összehasonlítás & Szöveghasonlóság": "Two-File Comparison & Text Similarity",
@@ -415,6 +416,28 @@ DYNAMIC_TRANSLATIONS = {
         " karakteren Diff.": " characters compared with Diff.",
     }
 }
+
+_UJ_FELIRATOK = {
+    "Megnyitás B": "Open L", "Megnyitás J": "Open R",
+    "Mentés B": "Save As L", "Mentés J": "Save As R",
+    "Időbélyeg törlés B": "Remove Time L", "Időbélyeg törlés J": "Remove Time R",
+    "⛶ Teljes képernyő (F11)": "⛶ Full Screen (F11)",
+    "≠ Különbségek": "≠ Differences",
+    "Bezárás B": "Close L", "Bezárás J": "Close R",
+    "Keresés B": "Find L", "Keresés J": "Find R", "➡ Újra": "➡ Redo",
+    "Keresés – bal oldal": "Find – left side", "Keresés – jobb oldal": "Find – right side",
+    "Keresett szöveg:": "Find what:", "Keresési mód": "Search mode", "Normál": "Normal",
+    "Bővített (\\n, \\t, \\xNN)": "Extended (\\n, \\t, \\xNN)", "Reguláris kifejezés": "Regular expression",
+    "Kis- és nagybetű számít": "Match case", "Csak teljes szó": "Whole word only",
+    "Körbekeresés": "Wrap around", "A pont az újsort is jelenti": ". matches newline",
+    "◀ Előző": "◀ Previous", "Következő ▶": "Next ▶", "Számlálás": "Count",
+    "Összes listázása": "Find all", "Összes jelölése": "Mark all", "Jelölés törlése": "Clear marks",
+    "Találatok": "Matches found", "Nincs találat": "Not found", "Hibás kifejezés": "Invalid expression",
+    "Nem mentett módosítás": "Unsaved changes",
+    "A szöveg módosult. Mented bezárás előtt?": "The text was changed. Save before closing?",
+}
+UI_TRANSLATIONS.setdefault("en", {}).update(_UJ_FELIRATOK)
+
 
 def tr(text):
     # A widgetek felirataihoz gyakran teszünk kozmetikai célú szóköz-
@@ -1575,6 +1598,29 @@ SORSZAM_SOR = re.compile(r'^\s*\d+\s*$', re.MULTILINE)
 WEBVTT_FEJLEC = re.compile(r'^\s*WEBVTT.*$', re.MULTILINE)
 
 
+def youtube_idobelyegek_torlese(szoveg: str) -> str:
+    """YouTube feliratok: .vtt, .sbv és a bemásolt átirat (0:05) időbélyegei."""
+    ido = r'(?:\d{1,2}:)?\d{1,2}:\d{2}'
+    vtt = szoveg.lstrip().startswith("WEBVTT")
+    # .vtt (óra nélkül is) és .sbv időzítő sorok
+    szoveg = re.sub(rf'(?m)^[ \t]*{ido}[.,]\d{{3}}[ \t]*(?:-->|,)[ \t]*{ido}[.,]\d{{3}}.*$', '', szoveg)
+    # önálló időbélyeg-sor
+    szoveg = re.sub(rf'(?m)^[ \t]*{ido}[ \t]*$', '', szoveg)
+    # sor eleji bélyeg: csak ha van 0:xx (így a "3:16" igehely megmarad)
+    if re.search(r'(?m)^[ \t]*0:[0-5]\d\b', szoveg):
+        szoveg = re.sub(rf'(?m)^[ \t]*{ido}[ \t]+', '', szoveg)
+    if vtt:
+        szoveg = re.sub(r'(?m)^(?:Kind|Language):.*$', '', szoveg)
+        szoveg = re.sub(r'<[^>\n]+>', '', szoveg)
+        # az automatikus feliratok "görgő" ismétléseinek kiszűrése
+        sorok = []
+        for sor in szoveg.splitlines():
+            if sor.strip() and (not sorok or sorok[-1] != sor.strip()):
+                sorok.append(sor.strip())
+        szoveg = "\n".join(sorok)
+    return szoveg
+
+
 # ============================================================================
 # TELJES KÉPERNYŐS EKG-NÉZET
 # ----------------------------------------------------------------------------
@@ -1699,7 +1745,7 @@ szinek_betoltese()
 #   - HTML, ODT, DOCX - mentés a kijelölések színével és az aláhúzással
 # Külső csomagot nem használ, így új licencnyilatkozat sem szükséges.
 # ============================================================================
-SZOVEG_KITERJESZTESEK = (".txt", ".srt", ".vtt", ".md", ".log", ".csv", ".tsv", ".json", ".xml",
+SZOVEG_KITERJESZTESEK = (".txt", ".srt", ".vtt", ".sbv", ".md", ".log", ".csv", ".tsv", ".json", ".xml",
                          ".tex", ".rst", ".ass", ".ssa", ".sbv", ".lrc", ".py")
 DOKUMENTUM_KITERJESZTESEK = (".html", ".htm", ".docx", ".odt", ".epub")
 TAMOGATOTT_KITERJESZTESEK = SZOVEG_KITERJESZTESEK + DOKUMENTUM_KITERJESZTESEK
@@ -1904,7 +1950,7 @@ def olvas_szoveg_fajl(utvonal) -> str:
 
 
 # -------------------------------- kijelölések (színek, aláhúzás) kimentése
-_MENTESBOL_KIHAGYOTT_TAGEK = {"sel", "mu_tores", "egyez_kijelolt", "hdiff_kijelolt", "ekg_hely"}
+_MENTESBOL_KIHAGYOTT_TAGEK = {"sel", "mu_tores", "kereses", "kereses_akt", "egyez_kijelolt", "hdiff_kijelolt", "ekg_hely"}
 
 
 def _szin_hex6(widget, szin):
@@ -2496,6 +2542,183 @@ class SotetGorgetosav(tk.Canvas):
             self._cmd("moveto", max(0.0, (self._poz(e) - self._fogott) / self._hossz()))
 
 
+class KilepoX:
+    """Teljes képernyőn: ha az egér a tetejére ér, nagy, bekarikázott X jelenik meg."""
+
+    def __init__(self, win, aktiv, kilepes):
+        self.win, self.aktiv = win, aktiv
+        c = self.c = tk.Canvas(win, width=72, height=72, highlightthickness=0, bg="#232b33", cursor="hand2")
+        c.create_oval(6, 6, 66, 66, fill="#c62828", outline="#ffffff", width=3)
+        for x0, x1 in ((24, 48), (48, 24)):
+            c.create_line(x0, 24, x1, 48, fill="#ffffff", width=6, capstyle="round")
+        c.bind("<Button-1>", lambda e: (self.rejt(), kilepes()))
+        win.bind("<Motion>", self._mozog, add="+")
+
+    def _mozog(self, e):
+        if not self.c.winfo_exists():
+            return
+        y = e.y_root - self.win.winfo_rooty()
+        if not self.aktiv() or y > 110:
+            self.rejt()
+        elif y <= 30:
+            self.c.place(relx=0.5, y=8, anchor="n")
+            tk.Misc.tkraise(self.c)
+
+    def rejt(self):
+        if self.c.winfo_exists():
+            self.c.place_forget()
+
+
+class KeresoAblak:
+    """Keresőablak: normál, bővített és reguláris kifejezéses mód."""
+
+    def __init__(self, app, text, melyik):
+        self.text = text
+        win = self.win = tk.Toplevel(app)
+        win.title(tr("Keresés – bal oldal" if melyik == 1 else "Keresés – jobb oldal"))
+        win.transient(app)
+        keret = ttk.Frame(win, padding=8)
+        keret.pack(fill="both", expand=True)
+        ttk.Label(keret, text=tr("Keresett szöveg:")).pack(anchor="w")
+        self.minta = ttk.Combobox(keret, width=52)
+        self.minta.pack(fill="x", pady=(0, 6))
+        modok = ttk.LabelFrame(keret, text=tr("Keresési mód"), padding=4)
+        modok.pack(fill="x")
+        self.mod = tk.StringVar(value="n")
+        for ertek, felirat in (("n", "Normál"), ("b", "Bővített (\\n, \\t, \\xNN)"), ("r", "Reguláris kifejezés")):
+            ttk.Radiobutton(modok, text=tr(felirat), value=ertek, variable=self.mod).pack(anchor="w")
+        self.opciok = {}
+        for kulcs, felirat in (("kis", "Kis- és nagybetű számít"), ("szo", "Csak teljes szó"),
+                               ("korbe", "Körbekeresés"), ("pont", "A pont az újsort is jelenti")):
+            v = self.opciok[kulcs] = tk.BooleanVar(value=kulcs == "korbe")
+            ttk.Checkbutton(keret, text=tr(felirat), variable=v).pack(anchor="w")
+        for sor in ((("◀ Előző", lambda: self.lep(-1)), ("Következő ▶", lambda: self.lep(1)), ("Számlálás", self.szamol)),
+                    (("Összes listázása", self.listaz), ("Összes jelölése", self.jelol), ("Jelölés törlése", self.torol))):
+            f = ttk.Frame(keret)
+            f.pack(fill="x", pady=(6, 0))
+            for felirat, parancs in sor:
+                ttk.Button(f, text=tr(felirat), command=parancs).pack(side="left", expand=True, fill="x", padx=2)
+        self.allapot = tk.StringVar()
+        ttk.Label(keret, textvariable=self.allapot).pack(anchor="w", pady=4)
+        self.lista = tk.Listbox(keret, height=8)
+        self.lista.pack(fill="both", expand=True)
+        self.lista.bind("<<ListboxSelect>>", self._listabol)
+        self.talalatok = []
+        text.tag_configure("kereses", background="#ff9ee5", foreground="#000000")
+        text.tag_configure("kereses_akt", background="#ff7a00", foreground="#000000")
+        self.minta.bind("<Return>", lambda e: self.lep(1))
+        self.minta.bind("<Shift-Return>", lambda e: self.lep(-1))
+        win.bind("<F3>", lambda e: self.lep(1))
+        win.bind("<Shift-F3>", lambda e: self.lep(-1))
+        win.bind("<Escape>", lambda e: self.bezar())
+        win.protocol("WM_DELETE_WINDOW", self.bezar)
+        self.minta.focus_set()
+
+    def _keres(self):
+        """Az összes találat (kezdet, vég) karakterpozíciója."""
+        p = self.minta.get()
+        if not p:
+            return []
+        if p not in self.minta["values"]:
+            self.minta["values"] = (p,) + tuple(self.minta["values"])[:14]
+        mod = self.mod.get()
+        if mod == "b":
+            jelek = {"n": "\n", "r": "\r", "t": "\t", "0": "\0", "\\": "\\"}
+            p = re.sub(r"\\(x[0-9a-fA-F]{2}|[nrt0\\])",
+                       lambda m: chr(int(m[1][1:], 16)) if m[1][0] == "x" else jelek[m[1]], p)
+        if mod != "r":
+            p = re.escape(p)
+        if self.opciok["szo"].get():
+            p = rf"(?<!\w)(?:{p})(?!\w)"
+        jelzok = re.MULTILINE
+        if not self.opciok["kis"].get():
+            jelzok |= re.IGNORECASE
+        if self.opciok["pont"].get():
+            jelzok |= re.DOTALL
+        try:
+            minta = re.compile(p, jelzok)
+        except re.error as e:
+            self.allapot.set(f"{tr('Hibás kifejezés')}: {e}")
+            return None
+        return [m.span() for m in minta.finditer(self.text.get("1.0", "end-1c")) if m.end() > m.start()]
+
+    def _pozicio(self, index):
+        return len(self.text.get("1.0", index))
+
+    def _mutat(self, kezd, veg):
+        a, b = f"1.0+{kezd}c", f"1.0+{veg}c"
+        for tag in ("sel", "kereses_akt"):
+            self.text.tag_remove(tag, "1.0", "end")
+            self.text.tag_add(tag, a, b)
+        self.text.tag_raise("kereses_akt")
+        self.text.mark_set("insert", b)
+        self.text.see(a)
+
+    def lep(self, irany):
+        h = self._keres()
+        if h is None:
+            return
+        akt = self.text.tag_ranges("kereses_akt")
+        if irany > 0:
+            hely = self._pozicio(akt[1] if akt else "insert")
+            jeloltek = [x for x in h if x[0] >= hely]
+        else:
+            hely = self._pozicio(akt[0] if akt else "insert")
+            jeloltek = [x for x in h if x[1] <= hely][::-1]
+        if not jeloltek and self.opciok["korbe"].get():
+            jeloltek = h if irany > 0 else h[::-1]
+        if not jeloltek:
+            self.allapot.set(tr("Nincs találat"))
+            return
+        self._mutat(*jeloltek[0])
+        self.allapot.set(f"{h.index(jeloltek[0]) + 1} / {len(h)}")
+
+    def szamol(self):
+        h = self._keres()
+        if h is not None:
+            self.allapot.set(f"{tr('Találatok')}: {len(h)}")
+
+    def jelol(self):
+        h = self._keres()
+        if h is None:
+            return
+        self.torol()
+        for a, b in h[:5000]:
+            self.text.tag_add("kereses", f"1.0+{a}c", f"1.0+{b}c")
+        self.text.tag_raise("kereses")
+        self.allapot.set(f"{tr('Találatok')}: {len(h)}")
+
+    def listaz(self):
+        h = self._keres()
+        if h is None:
+            return
+        self.lista.delete(0, "end")
+        self.talalatok = h[:2000]
+        t = self.text.get("1.0", "end-1c")
+        sorok = t.split("\n")
+        kezdetek = [0]
+        for sor in sorok:
+            kezdetek.append(kezdetek[-1] + len(sor) + 1)
+        for a, _ in self.talalatok:
+            n = bisect_right(kezdetek, a) - 1
+            self.lista.insert("end", f"{n + 1}:  {sorok[n].strip()[:90]}")
+        self.allapot.set(f"{tr('Találatok')}: {len(h)}")
+
+    def _listabol(self, event=None):
+        k = self.lista.curselection()
+        if k:
+            self._mutat(*self.talalatok[k[0]])
+
+    def torol(self):
+        if self.text.winfo_exists():
+            for tag in ("kereses", "kereses_akt"):
+                self.text.tag_remove(tag, "1.0", "end")
+
+    def bezar(self):
+        self.torol()
+        self.win.destroy()
+
+
 class EgyezesEKGNezet:
     """Teljes képernyős kétpaneles nézet + EKG-szerű egyezési hullámsáv."""
 
@@ -2675,7 +2898,7 @@ class EgyezesEKGNezet:
         win.protocol("WM_DELETE_WINDOW", self._bezar)
 
         # --- felső eszköztár
-        bar = tk.Frame(win, bg=T["panel"])
+        bar = self._bar = tk.Frame(win, bg=T["panel"])
         bar.pack(side="top", fill="x")
         tk.Label(bar, text=tr("Egyezési hullám – teljes képernyő"), bg=T["panel"], fg=T["szoveg"],
                  font=("Segoe UI", 11, "bold")).pack(side="left", padx=10, pady=6)
@@ -2699,7 +2922,7 @@ class EgyezesEKGNezet:
                       activebackground="#33404b", activeforeground="#ffffff", relief="flat", bd=0,
                       padx=14, pady=2, cursor="hand2", font=("Segoe UI", 13, "bold")).pack(side="left", padx=2)
         self._gomb(bar, "✕ Kilépés (Esc)", self._bezar).pack(side="right", padx=8, pady=5)
-        self._gomb(bar, "F11 teljes/ablak", self._teljes_kapcsolo).pack(side="right", padx=2, pady=5)
+        self._gomb(bar, "⛶", self._teljes_kapcsolo).pack(side="right", padx=2, pady=5)
 
         # --- fő terület: felül a két szöveg, alul az EKG
         self.paned = tk.PanedWindow(win, orient="vertical", sashwidth=7, bd=0, bg=T["hatter"],
@@ -2739,7 +2962,7 @@ class EgyezesEKGNezet:
         self.paned.add(felso, stretch="always", minsize=160)
 
         also = tk.Frame(self.paned, bg=T["ekg_hatter"])
-        fej = tk.Frame(also, bg=T["panel"])
+        fej = self._fej = tk.Frame(also, bg=T["panel"])
         fej.pack(side="top", fill="x")
         self.info_var = tk.StringVar(
             value=tr("Kattintás / húzás: ugrás mindkét szövegben  •  Görgő: nagyítás  •  "
@@ -2771,7 +2994,7 @@ class EgyezesEKGNezet:
         c.bind("<Button-4>", self._kerek)
         c.bind("<Button-5>", self._kerek)
 
-        win.bind("<Escape>", lambda e: self._bezar())
+        win.bind("<Escape>", lambda e: self._teljes_beallit(False) if self._teljes else self._bezar())
         win.bind("<F11>", self._teljes_kapcsolo)
         win.bind("<Left>", lambda e: self._eltol_aranyban(-0.1))
         win.bind("<Right>", lambda e: self._eltol_aranyban(0.1))
@@ -2781,12 +3004,25 @@ class EgyezesEKGNezet:
         for k in ("<minus>", "<KP_Subtract>"):
             win.bind(k, lambda e: self._nagyit(1 / 1.4))
         win.focus_force()
+        self._teljes = False
+        self._x = KilepoX(win, lambda: self._teljes, lambda: self._teljes_beallit(False))
+        self._teljes_beallit(True)
 
     def _teljes_kapcsolo(self, event=None):
+        self._teljes_beallit(not self._teljes)
+
+    def _teljes_beallit(self, teljes):
+        self._teljes = teljes
+        if teljes:
+            self._bar.pack_forget()
+            self._fej.pack_forget()
+        else:
+            self._bar.pack(side="top", fill="x", before=self.paned)
+            self._fej.pack(side="top", fill="x", before=self.canvas)
+            self._x.rejt()
         try:
-            uj = not bool(int(self.win.attributes("-fullscreen")))
-            self.win.attributes("-fullscreen", uj)
-            if not uj:
+            self.win.attributes("-fullscreen", teljes)
+            if not teljes:
                 self.win.geometry("1400x850+40+40")
         except tk.TclError:
             pass
@@ -3477,7 +3713,7 @@ APACHE_LICENSE_TEXT = r"""                                 Apache License
    limitations under the License.
 """
 
-ABOUT_TEXT = r"""# SzTextCompar 1.0
+ABOUT_TEXT = r"""# SzTextCompar 2.0
 Text similarity and comparison analyzer
 
 Copyright 2026 szabiz
@@ -4088,7 +4324,7 @@ class SzTextCompar(tk.Tk):
     def __init__(self):
         super().__init__()
         self._ikon_beallitasa()
-        self.title(tr("SzTextCompar 1.0 - Szöveghasonlóság-elemző"))
+        self.title(tr("SzTextCompar 2.0 - Szöveghasonlóság-elemző"))
         self.geometry("1350x850")
         self.minsize(950, 600)
 
@@ -4097,6 +4333,7 @@ class SzTextCompar(tk.Tk):
         self.utolso_mappa = None
 
         self.elozmeny_stack = []
+        self.ujra_stack = []
         self._tree_sort_state = {}
 
         # Közös betűtípus-objektum a bal/jobb szövegmezőkhöz: egy Tk Font példány
@@ -4304,7 +4541,7 @@ class SzTextCompar(tk.Tk):
         set_language(lang)
         for child in list(self.winfo_children()):
             child.destroy()
-        self.elozmeny_stack = []
+        self.elozmeny_stack, self.ujra_stack = [], []
         self.fajl1_utvonal, self.fajl2_utvonal = f1, f2
         self._epitsd_felulet()
         self._nyelv_menu_letrehozasa()
@@ -4316,23 +4553,74 @@ class SzTextCompar(tk.Tk):
             self.cimke1_var.set(f"{tr(tr("Bal fájl"))}: {Path(f1).name if f1 else tr(tr("(nincs betöltve)"))}")
             self.cimke2_var.set(f"{tr(tr("Jobb fájl"))}: {Path(f2).name if f2 else tr(tr("(nincs betöltve)"))}")
 
+    def _alapok(self):
+        """Az utoljára betöltött / mentett tartalom oldalanként (a módosítás észleléséhez)."""
+        if not hasattr(self, "_alap"):
+            self._alap = ["", ""]
+        return self._alap
+
+    def _pillanatkep(self):
+        oldalak = [(w.get("1.0", "end-1c"), [str(i) for i in w.tag_ranges("mu_tores")])
+                   for w in (self.text1, self.text2)]
+        return (oldalak, (self.cimke1_var.get(), self.cimke2_var.get()),
+                (self.fajl1_utvonal, self.fajl2_utvonal), list(self._alapok()))
+
+    def _visszaallit(self, kep):
+        oldalak, cimkek, utak, alap = kep
+        self._kiemelesek_torlese()
+        for w, (szoveg, torések) in zip((self.text1, self.text2), oldalak):
+            w.delete("1.0", "end")
+            w.insert("1.0", szoveg)
+            if torések:
+                w.tag_add("mu_tores", *torések)
+        self.cimke1_var.set(cimkek[0])
+        self.cimke2_var.set(cimkek[1])
+        self.fajl1_utvonal, self.fajl2_utvonal = utak
+        self._alap = list(alap)
+
     def _allapot_mentes(self):
-        s1 = self.text1.get("1.0", "end-1c")
-        s2 = self.text2.get("1.0", "end-1c")
-        self.elozmeny_stack.append((s1, s2))
-        if len(self.elozmeny_stack) > 20:
-            self.elozmeny_stack.pop(0)
+        self._kiemelesek_torlese()
+        self.elozmeny_stack.append(self._pillanatkep())
+        del self.elozmeny_stack[:-20]
+        self.ujra_stack = []
 
     def visszalepes(self):
         if not self.elozmeny_stack:
             messagebox.showinfo(tr("Vissza"), "Nincs több visszavonható lépés.")
             return
-        s1, s2 = self.elozmeny_stack.pop()
-        self.text1.delete("1.0", "end")
-        self.text1.insert("1.0", s1)
-        self.text2.delete("1.0", "end")
-        self.text2.insert("1.0", s2)
+        self.ujra_stack = getattr(self, "ujra_stack", []) + [self._pillanatkep()]
+        self._visszaallit(self.elozmeny_stack.pop())
         self.statusz_var.set(tr("Sikeres visszalépés az előző állapotba."))
+
+    def elore_lepes(self):
+        if not getattr(self, "ujra_stack", []):
+            return
+        self.elozmeny_stack.append(self._pillanatkep())
+        self._visszaallit(self.ujra_stack.pop())
+
+    def oldal_bezaras(self, melyik):
+        w = self.text1 if melyik == 1 else self.text2
+        szoveg = w.get("1.0", "end-1c")
+        if szoveg != self._alapok()[melyik - 1]:
+            valasz = messagebox.askyesnocancel(tr("Nem mentett módosítás"),
+                                               tr("A szöveg módosult. Mented bezárás előtt?"))
+            if valasz is None or (valasz and not self.fajl_mentes(melyik)):
+                return
+        self._allapot_mentes()
+        w.delete("1.0", "end")
+        self._alap[melyik - 1] = ""
+        if melyik == 1:
+            self.fajl1_utvonal = None
+            self.cimke1_var.set(tr("Bal fájl: (nincs betöltve)"))
+        else:
+            self.fajl2_utvonal = None
+            self.cimke2_var.set(tr("Jobb fájl: (nincs betöltve)"))
+
+    def kereso_ablak(self, melyik):
+        regi = getattr(self, "_kereso", None)
+        if regi is not None and regi.win.winfo_exists():
+            regi.bezar()
+        self._kereso = KeresoAblak(self, self.text1 if melyik == 1 else self.text2, melyik)
 
     def _epitsd_felulet(self):
         self.notebook = ttk.Notebook(self)
@@ -4360,7 +4648,7 @@ class SzTextCompar(tk.Tk):
                                             font=("TkDefaultFont", 11, "bold"), background="#fff7d6")
         self._mozgasjelzo_szoveg.pack(pady=(5, 0))
 
-        statusz_keret = ttk.Frame(self, padding=6, relief="sunken")
+        statusz_keret = self._statusz_keret = ttk.Frame(self, padding=6, relief="sunken")
         statusz_keret.pack(side="bottom", fill="x")
         
         self.statusz_var = tk.StringVar(value=tr("Nyiss meg két fájlt, vagy válassz ellenőrzési típust."))
@@ -4392,38 +4680,26 @@ class SzTextCompar(tk.Tk):
         self._mozgasjelzo_keret.place_forget()
 
     def _epitsd_ketfajl_nezet(self, szulo):
-        eszkoztar1 = ttk.Frame(szulo, padding=(6, 6, 6, 2))
-        eszkoztar1.pack(side="top", fill="x")
+        # 1. sor: a bal oldal gombjai balra, a jobb oldaléi a jobb panel fölött
+        eszkoztar1 = ttk.Frame(szulo, padding=(6, 0))
+        eszkoztar1.pack(side="top", fill="x", pady=(3, 0))
+        for oszlop, n, j in ((0, 1, "B"), (1, 2, "J")):
+            eszkoztar1.columnconfigure(oszlop, weight=1, uniform="oldal")
+            csoport = ttk.Frame(eszkoztar1)
+            csoport.grid(row=0, column=oszlop, sticky="w")
+            for felirat, angol, parancs in (("Megnyitás", "Open", self.fajl_megnyitas),
+                                            ("Mentés", "Save As", self.fajl_mentes),
+                                            ("Bezárás", "Close", self.oldal_bezaras),
+                                            ("Időbélyeg törlés", "Remove Time", self.idobelyeg_torles),
+                                            ("Keresés", "Find", self.kereso_ablak)):
+                ttk.Button(csoport, text=angol if CURRENT_LANGUAGE == "en" else tr(felirat),
+                           command=lambda p=parancs, n=n: p(n)).pack(side="left", padx=4)
 
-        ttk.Button(eszkoztar1, text=tr("⬅ Vissza"), command=self.visszalepes).pack(side="left", padx=4)
-        ttk.Separator(eszkoztar1, orient="vertical").pack(side="left", fill="y", padx=6)
+        eszkoztar2 = ttk.Frame(szulo, padding=(6, 0))
+        eszkoztar2.pack(side="top", fill="x", pady=(3, 0))
 
-        ttk.Button(eszkoztar1, text=tr("Bal fájl megnyitása..."),
-                   command=lambda: self.fajl_megnyitas(1)).pack(side="left", padx=4)
-        ttk.Button(eszkoztar1, text=tr("Jobb fájl megnyitása..."),
-                   command=lambda: self.fajl_megnyitas(2)).pack(side="left", padx=4)
-        
-        ttk.Separator(eszkoztar1, orient="vertical").pack(side="left", fill="y", padx=6)
-        
-        ttk.Button(eszkoztar1, text=tr("Bal mentése másként..."),
-                   command=lambda: self.fajl_mentes(1)).pack(side="left", padx=4)
-        ttk.Button(eszkoztar1, text=tr("Jobb mentése másként..."),
-                   command=lambda: self.fajl_mentes(2)).pack(side="left", padx=4)
-
-        ttk.Separator(eszkoztar1, orient="vertical").pack(side="left", fill="y", padx=6)
-
-        betumeret_keret = ttk.Frame(eszkoztar1)
-        betumeret_keret.pack(side="left")
-        for szoveg, parancs in (("🔍−", lambda: self._betumeret_valtas(-1)),
-                                ("🔍", self._betumeret_visszaallitas),
-                                ("🔍+", lambda: self._betumeret_valtas(1))):
-            ttk.Button(betumeret_keret, text=szoveg, command=parancs).pack(side="left", padx=1)
-
-        eszkoztar2 = ttk.Frame(szulo, padding=(6, 2, 6, 6))
-        eszkoztar2.pack(side="top", fill="x")
-
-        mod_keret = ttk.LabelFrame(eszkoztar2, text=tr("Elemzési mód"), padding=(6, 3))
-        mod_keret.pack(side="left", padx=(2, 6))
+        mod_keret = ttk.Frame(eszkoztar2)
+        mod_keret.pack(side="left", padx=(4, 10))
 
         self.ellenorzes_tipus_var = tk.StringVar(value=tr(tr("Winnowing Ujjlenyomat (szövegegyezés-vizsgálat)")))
         tipusok = [
@@ -4439,14 +4715,15 @@ class SzTextCompar(tk.Tk):
         ]
         self.tipus_combo = ttk.Combobox(mod_keret, textvariable=self.ellenorzes_tipus_var,
                                         values=tipusok, state="readonly", width=38)
-        self.tipus_combo.pack(side="left", padx=4)
+        self.tipus_combo.pack(side="left")
+        ttk.Separator(mod_keret, orient="horizontal").pack(side="left", ipadx=9)
         self.tipus_combo.bind(
         "<<ComboboxSelected>>",
         self._frissit_diff_opciok
         )
 
         ttk.Button(mod_keret, text=tr("Indítás"), command=self.osszehasonlitas,
-                   style="Accent.TButton").pack(side="left", padx=(5, 0))
+                   style="Accent.TButton").pack(side="left")
         
         # Összesítő tábla gomb
         ttk.Button(eszkoztar2, text=tr("📋 Összesítő Tábla & Hasonlósági Index"), 
@@ -4456,10 +4733,7 @@ class SzTextCompar(tk.Tk):
 
         ttk.Separator(eszkoztar2, orient="vertical").pack(side="left", fill="y", padx=6)
 
-        self.diff_opcio_keret = ttk.LabelFrame(
-        eszkoztar2,
-        text="Diff beállítások"
-        )
+        self.diff_opcio_keret = ttk.Frame(eszkoztar2)
         self.diff_opcio_keret.pack(side="left", padx=6)
 
         self.szokoz_ki_var = tk.BooleanVar(value=False)
@@ -4482,22 +4756,37 @@ class SzTextCompar(tk.Tk):
         self.szinkron_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(eszkoztar2, text=tr("Szinkron görgetés"), variable=self.szinkron_var).pack(side="left", padx=6)
 
-        eszkoztar3 = ttk.Frame(szulo, padding=(6, 2, 6, 6))
-        eszkoztar3.pack(side="top", fill="x")
+        eszkoztar3 = ttk.Frame(szulo, padding=(6, 0))
+        eszkoztar3.pack(side="top", fill="x", pady=(3, 0))
 
-        ttk.Button(eszkoztar3, text=tr("Bal: időbélyeg törlés"),
-                   command=lambda: self.idobelyeg_torles(1)).pack(side="left", padx=4)
-        ttk.Button(eszkoztar3, text=tr("Jobb: időbélyeg törlés"),
-                   command=lambda: self.idobelyeg_torles(2)).pack(side="left", padx=4)
+        ttk.Button(eszkoztar3, text=tr("⬅ Vissza"), command=self.visszalepes).pack(side="left", padx=4)
+        ttk.Button(eszkoztar3, text=tr("➡ Újra"), command=self.elore_lepes).pack(side="left", padx=4)
+        self.bind("<Control-f>", lambda e: self.kereso_ablak(2 if self.focus_get() is self.text2 else 1))
+        for jel, parancs in (("🔍−", lambda: self._betumeret_valtas(-1)),
+                             ("🔍", self._betumeret_visszaallitas),
+                             ("🔍+", lambda: self._betumeret_valtas(1))):
+            ttk.Button(eszkoztar3, text=jel, width=4, command=parancs).pack(side="left", padx=1)
+        ttk.Button(eszkoztar3, text="⛶", width=4,
+                   command=self._teljes_kepernyo).pack(side="left", padx=4)
+        self.bind("<F11>", self._teljes_kepernyo)
+        self.bind("<Escape>", lambda e: self._teljes_beallit(False), add="+")
+        self._eszkoztarak = (eszkoztar1, eszkoztar2, eszkoztar3)
+        self._teljes = False
+        self._x = KilepoX(self, lambda: self._teljes, lambda: self._teljes_beallit(False))
         ttk.Separator(eszkoztar3, orient="vertical").pack(side="left", fill="y", padx=6)
         ttk.Button(eszkoztar3, text=tr("Sorok szinkronizálása (Diff blokk)"),
                    command=self.sorok_szinkronizalasa).pack(side="left", padx=4)
         ttk.Separator(eszkoztar3, orient="vertical").pack(side="left", fill="y", padx=6)
         ttk.Button(eszkoztar3, text=tr("🌐 HTML Riport"),
                    command=self.html_riport_general).pack(side="left", padx=4)
-        ttk.Button(eszkoztar3, text=tr("🔎 Egyezések vizuális nézete"),
-                   command=self.vizualis_egyezesek).pack(side="left", padx=4)
-        ttk.Button(eszkoztar3, text=tr("📈 Teljes képernyő (EKG)"),
+        self.egyezes_aktiv_var = tk.BooleanVar(value=False)
+        self._kapcsolo_gomb(eszkoztar3, tr("🔎 Egyezések vizuális nézete"), self.egyezes_aktiv_var, self.vizualis_egyezesek).pack(side="left", padx=4)
+        self.kul_aktiv_var = tk.BooleanVar(value=False)
+        self._kapcsolo_gomb(eszkoztar3, tr("≠ Különbségek"), self.kul_aktiv_var, self.kulonbsegek_nezete).pack(side="left", padx=4)
+        for jel, irany in (("◀", -1), ("▶", 1)):
+            ttk.Button(eszkoztar3, text=jel, width=3,
+                       command=lambda i=irany: self._kulonbseg_lep(i)).pack(side="left")
+        ttk.Button(eszkoztar3, text="📈", width=4,
                    command=self.teljes_kepernyo_ekg).pack(side="left", padx=4)
 
         self.hdiff_nav_szeparator = ttk.Separator(eszkoztar3, orient="vertical")
@@ -4508,6 +4797,8 @@ class SzTextCompar(tk.Tk):
                    command=self._hagyomanyos_diff_kovetkezo).pack(side="left", padx=4)
         self.hdiff_szamlalo_var = tk.StringVar(value="")
         ttk.Label(self.hdiff_nav_keret, textvariable=self.hdiff_szamlalo_var).pack(side="left", padx=6)
+
+        self._egyforma_magassag((eszkoztar1, eszkoztar2, eszkoztar3))
 
         fo_keret = ttk.Frame(szulo)
         fo_keret.pack(side="top", fill="both", expand=True, padx=6, pady=4)
@@ -4550,14 +4841,36 @@ class SzTextCompar(tk.Tk):
                              foreground=szin_kontraszt(SZINEK["hdiff_kijelolt"]), underline=True)
             self._frissit_diff_opciok()
             
+    def _egyforma_magassag(self, sorok):
+        """Minden eszköztársor és benne minden vezérlő azonos magasságú."""
+        minta = ttk.Button(self, text="Ág")
+        magas = minta.winfo_reqheight()
+        minta.destroy()
+
+        def nyujt(szulo):
+            for w in szulo.winfo_children():
+                if w.winfo_class() in ("TButton", "TCombobox", "TCheckbutton", "TFrame"):
+                    if w.winfo_manager() == "pack":
+                        w.pack_configure(fill="y", pady=0)
+                    elif w.winfo_manager() == "grid":
+                        w.grid_configure(sticky="nsw")
+                    nyujt(w)
+
+        for sor in sorok:
+            nyujt(sor)
+            sor.configure(height=magas)
+            sor.pack_propagate(False)
+            sor.grid_propagate(False)
+        sorok[0].rowconfigure(0, weight=1)
+
     def _frissit_diff_opciok(self, event=None):
 
         aktualis_mod = untr(self.ellenorzes_tipus_var.get())
 
         if aktualis_mod.startswith("Hagyományos Diff"):
-            self.diff_opcio_keret.pack(side="left", padx=6)
+            self.diff_opcio_keret.pack(side="left", fill="y", padx=6)
             self.hdiff_nav_szeparator.pack(side="left", fill="y", padx=6)
-            self.hdiff_nav_keret.pack(side="left")
+            self.hdiff_nav_keret.pack(side="left", fill="y")
 
         else:
             self.diff_opcio_keret.pack_forget()
@@ -4650,7 +4963,7 @@ class SzTextCompar(tk.Tk):
     def _egyezesi_tagek_torlese(self):
         for t in (self.text1, self.text2):
             for tag in list(t.tag_names()):
-                if tag.startswith("egyez_"): t.tag_remove(tag, "1.0", "end")
+                if tag.startswith(("egyez_", "kul_")): t.tag_remove(tag, "1.0", "end")
 
     def _egyezesi_blokkok_alkalmazasa(self, blokkok):
         self._egyezesi_tagek_torlese()
@@ -4834,6 +5147,119 @@ class SzTextCompar(tk.Tk):
         self._egyezesi_panel = None
         if hasattr(self, "_fo_keret"):
             self._fo_keret.columnconfigure(2, weight=0, minsize=0)
+
+    def _teljes_kepernyo(self, event=None):
+        self._teljes_beallit(not self._teljes)
+
+    def _teljes_beallit(self, teljes):
+        if teljes == self._teljes:
+            return
+        self._teljes = teljes
+        panel = self._egyezesi_panel
+        if teljes:
+            self._menu_nev = str(self["menu"])
+            self.config(menu="")
+            self.notebook.select(self.ful_ketfajl)
+            ttk.Style(self).layout("Teljes.TNotebook.Tab", [])
+            self.notebook.configure(style="Teljes.TNotebook")
+            for w in self._eszkoztarak + (self._statusz_keret,):
+                w.pack_forget()
+            if panel is not None and panel.winfo_exists():
+                panel.grid_remove()
+                self._fo_keret.columnconfigure(2, minsize=0)
+        else:
+            self._x.rejt()
+            self.config(menu=self._menu_nev)
+            self.notebook.configure(style="TNotebook")
+            for w in self._eszkoztarak:
+                w.pack(side="top", fill="x", pady=(3, 0), before=self._fo_keret)
+            self._statusz_keret.pack(side="bottom", fill="x", before=self.notebook)
+            if panel is not None and panel.winfo_exists():
+                panel.grid()
+                self._fo_keret.columnconfigure(2, minsize=245)
+        self.attributes("-fullscreen", teljes)
+
+    def _kiemelesek_torlese(self):
+        self._egyezesi_panel_bezarasa()
+        self._egyezesi_tagek_torlese()
+        self._kulonbsegek = []
+        self.egyezes_aktiv_var.set(False)
+        self.kul_aktiv_var.set(False)
+
+    def _kapcsolo_gomb(self, szulo, felirat, var, mutat):
+        """Ugyanolyan gomb, mint a többi, de aktív állapotban benyomva marad."""
+        def kattintas():
+            var.set(not var.get())
+            self._nezet_kapcsolo(var, mutat)
+
+        gomb = ttk.Button(szulo, text=felirat, command=kattintas)
+
+        def frissit(*_):
+            gomb.state(["pressed" if var.get() else "!pressed"])
+
+        var.trace_add("write", frissit)
+        # a ttk egérkezelése törli a benyomott állapotot, ezért utána visszaállítjuk
+        for esemeny in ("<ButtonRelease-1>", "<Enter>", "<Leave>", "<KeyRelease-space>"):
+            gomb.bind(esemeny, lambda e: gomb.after_idle(frissit), add="+")
+        return gomb
+
+    def _nezet_kapcsolo(self, var, mutat):
+        be = var.get()
+        self._kiemelesek_torlese()
+        if be and self.text1.get("1.0", "end").strip() and self.text2.get("1.0", "end").strip():
+            mutat()
+            var.set(True)
+        elif be:
+            mutat()  # figyelmeztet, hogy hiányzik a szöveg
+
+    def kulonbsegek_nezete(self):
+        """Szószintű eltérések: piros = csak balban, zöld = csak jobbban, sárga = módosult."""
+        t1 = self.text1.get("1.0", "end-1c")
+        t2 = self.text2.get("1.0", "end-1c")
+        if not t1.strip() or not t2.strip():
+            messagebox.showwarning(tr("≠ Különbségek"), tr("Mindkét szövegmezőnek tartalmaznia kell szöveget."))
+            return
+        for w in (self.text1, self.text2):
+            for tag in ("elter", "sor_elter", "hdiff_kijelolt"):
+                w.tag_remove(tag, "1.0", "end")
+            for tag, szin in (("kul_bal", "#ffc2c2"), ("kul_jobb", "#bdeebd"), ("kul_mas", "#ffe08a")):
+                w.tag_configure(tag, background=szin, foreground="#000000")
+                w.tag_raise(tag)
+            w.tag_raise("sel")
+
+        def szavak(t):
+            m = list(re.finditer(r"\w+|[^\w\s]", t))
+            return [x.group() for x in m], [x.span() for x in m]
+
+        a, ha = szavak(t1)
+        b, hb = szavak(t2)
+        self._kulonbsegek = []
+        for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+            if op == "equal":
+                continue
+            tag = {"delete": "kul_bal", "insert": "kul_jobb", "replace": "kul_mas"}[op]
+            helyek = []
+            for w, t, h, x, y in ((self.text1, t1, ha, i1, i2), (self.text2, t2, hb, j1, j2)):
+                if y > x:
+                    kezd = _offset_to_tk_index(t, h[x][0])
+                    w.tag_add(tag, kezd, _offset_to_tk_index(t, h[y - 1][1]))
+                else:
+                    kezd = _offset_to_tk_index(t, h[x][0] if x < len(h) else len(t))
+                helyek.append(kezd)
+            self._kulonbsegek.append(helyek)
+        self._kul_index = -1
+        self.statusz_var.set(f"≠ {len(self._kulonbsegek)}")
+        self._kulonbseg_lep(1)
+
+    def _kulonbseg_lep(self, irany):
+        lista = getattr(self, "_kulonbsegek", [])
+        if not lista:
+            return
+        self._kul_index = (self._kul_index + irany) % len(lista)
+        for w, idx in zip((self.text1, self.text2), lista[self._kul_index]):
+            w.see(idx)
+            self._frissit_sorszamok_debounce(w)
+        self.statusz_var.set(f"≠ {self._kul_index + 1} / {len(lista)}")
 
     def vizualis_egyezesek(self):
         szoveg1 = self.text1.get("1.0", "end-1c")
@@ -5136,6 +5562,7 @@ class SzTextCompar(tk.Tk):
                 self.text1.tag_add("mu_tores", idx, f"{idx}+1c")
             self.after_idle(lambda: self._frissit_sorszamok(self.text1))
             self.cimke1_var.set(tr(f"Bal fájl: {Path(utvonal).name}"))
+            self._alapok()[0] = self.text1.get("1.0", "end-1c")
         else:
             self.fajl2_utvonal = utvonal
             self.text2.delete("1.0", "end")
@@ -5145,6 +5572,7 @@ class SzTextCompar(tk.Tk):
                 self.text2.tag_add("mu_tores", idx, f"{idx}+1c")
             self.after_idle(lambda: self._frissit_sorszamok(self.text2))
             self.cimke2_var.set(tr(f"Jobb fájl: {Path(utvonal).name}"))
+            self._alapok()[1] = self.text2.get("1.0", "end-1c")
 
     _MENTESI_FORMATUMOK = [
         (".txt", "Szövegfájl (kiemelés nélkül)", "*.txt"),
@@ -5340,7 +5768,10 @@ class SzTextCompar(tk.Tk):
                 else:
                     with open(utvonal, "w", encoding="utf-8") as f:
                         f.write("".join(t for t, _ in futasok))
+            if tartalom_mod == "teljes":
+                self._alapok()[melyik - 1] = widget.get("1.0", "end-1c")
             messagebox.showinfo(tr("Mentve"), tr(f"Sikeresen elmentve:\n{utvonal}"))
+            return True
         except Exception as e:
             messagebox.showerror(tr("Hiba"), tr(f"Nem sikerült menteni:\n{e}"))
 
@@ -5374,7 +5805,8 @@ class SzTextCompar(tk.Tk):
 
         self._allapot_mentes()
         eredeti = eredeti.lstrip("\ufeff")
-        uj = IDOBELYEG_SOR.sub("", eredeti)
+        uj = youtube_idobelyegek_torlese(eredeti)
+        uj = IDOBELYEG_SOR.sub("", uj)
         uj = IDOBELYEG_INLINE.sub("", uj)
         uj = SORSZAM_SOR.sub("", uj)
         uj = WEBVTT_FEJLEC.sub("", uj)
@@ -6465,6 +6897,7 @@ class SzTextCompar(tk.Tk):
             self.fajl1_utvonal = str(fajl1_utv)
             self.text1.delete("1.0", "end")
             self.text1.insert("1.0", t1)
+            self._alapok()[0] = self.text1.get("1.0", "end-1c")
             self.cimke1_var.set(tr(f"Bal fájl: {fajl1_nev}"))
         except Exception as e:
             messagebox.showerror(tr("Hiba"), f"Nem sikerült megnyitni: {fajl1_nev}\n{e}")
@@ -6475,6 +6908,7 @@ class SzTextCompar(tk.Tk):
             self.fajl2_utvonal = str(fajl2_utv)
             self.text2.delete("1.0", "end")
             self.text2.insert("1.0", t2)
+            self._alapok()[1] = self.text2.get("1.0", "end-1c")
             self.cimke2_var.set(tr(f"Jobb fájl: {fajl2_nev}"))
         except Exception as e:
             messagebox.showerror(tr("Hiba"), f"Nem sikerült megnyitni: {fajl2_nev}\n{e}")
@@ -6486,5 +6920,8 @@ class SzTextCompar(tk.Tk):
 
 
 if __name__ == "__main__":
+    # A lefagyasztott (.exe) változatban e nélkül minden háttérfolyamat új főablakot nyit.
+    # Ennek kell az első utasításnak lennie.
+    multiprocessing.freeze_support()
     app = SzTextCompar()
     app.mainloop()
