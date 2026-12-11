@@ -87,7 +87,7 @@ The similarity algorithms used (Simhash, Winnowing, TF-IDF/cosine, Jaccard, suff
 
 > The application's results are similarity indicators only, and do not by themselves prove copying, plagiarism, or copyright infringement.
 >
-![1](SzTc_1.jpg)
+![1](SzTc_1b.jpg)
 ![2](SzTc_2.jpg)
 ![3](SzTc_3.jpg)
 ![4](SzTc_4.jpg)
